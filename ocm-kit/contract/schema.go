@@ -7,7 +7,6 @@ import (
 
 const (
 	LabelName  = "ext.ocm.software/component-contract"
-	MediaType  = "application/vnd.ext.ocm.software.component-contract+yaml"
 	APIVersion = "v1"
 	Kind       = "ComponentContract"
 )
@@ -15,8 +14,8 @@ const (
 type ComponentContract struct {
 	APIVersion string   `json:"apiVersion"`
 	Kind       string   `json:"kind" validate:"eq=ComponentContract"`
-	Requires   Requires `json:"requires,omitempty"`
-	Provides   Provides `json:"provides,omitempty"`
+	Requires   Requires `json:"requires,omitzero"`
+	Provides   Provides `json:"provides,omitzero"`
 }
 
 type Requires struct {

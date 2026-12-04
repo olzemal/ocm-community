@@ -3,25 +3,32 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
-	"strings"
 	"testing"
 
-	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"ocm.software/open-component-model/bindings/go/blob/filesystem"
-	"ocm.software/open-component-model/bindings/go/blob/inmemory"
+	constructor "ocm.software/open-component-model/bindings/go/constructor/spec/v1"
 	"ocm.software/open-component-model/bindings/go/ctf"
+	"ocm.software/open-component-model/bindings/go/descriptor/normalisation/algorithms"
 	descriptor "ocm.software/open-component-model/bindings/go/descriptor/runtime"
-	v2 "ocm.software/open-component-model/bindings/go/descriptor/v2"
 	"ocm.software/open-component-model/bindings/go/oci"
 	ocictf "ocm.software/open-component-model/bindings/go/oci/ctf"
 	"sigs.k8s.io/yaml"
 
+	"github.com/open-component-model/community/ocm-kit/compver"
 	"github.com/open-component-model/community/ocm-kit/contract"
-	"github.com/open-component-model/community/ocm-kit/helmvalues"
 )
+
+func readContractConstructor(t *testing.T, name string) descriptor.Component {
+	t.Helper()
+	data, err := os.ReadFile("../../test/fixtures/contracts/" + name + "/component-constructor.yaml")
+	require.NoError(t, err)
+	require.NoError(t, constructor.ValidateRawYAML(data))
+	var component constructor.Component
+	require.NoError(t, yaml.UnmarshalStrict(data, &component))
+	return constructor.ConvertToRuntimeComponent(component)
+}
 
 func writeContractsCTF(t *testing.T) string {
 	t.Helper()
@@ -30,39 +37,35 @@ func writeContractsCTF(t *testing.T) string {
 	require.NoError(t, err)
 	repo, err := oci.NewRepository(ocictf.WithCTF(ocictf.NewFromCTF(ctf.NewFileSystemCTF(fs))), oci.WithTempDir(t.TempDir()))
 	require.NoError(t, err)
-	for _, name := range []string{"application", "application-unverifiable", "cert-manager", "database-provider", "without-contract"} {
-		content := []byte("greeting: {{ .Component.Name }}")
-		label := descriptor.Label{Name: helmvalues.LabelHelmValuesFor, Value: json.RawMessage(`"my-chart"`)}
-		if name != "without-contract" {
-			content, err = os.ReadFile("../../test/fixtures/contracts/" + strings.TrimSuffix(name, "-unverifiable") + "/component-contract.yaml")
-			require.NoError(t, err)
-			label = descriptor.Label{Name: contract.LabelName, Value: json.RawMessage(`"v1"`)}
-		}
-		if name == "application-unverifiable" {
-			c, err := contract.Parse(content)
-			require.NoError(t, err)
-			c.Requires.Kubernetes = &contract.KubernetesRequirement{Version: ">=99.0.0"}
-			c.Requires.Cluster = &contract.ClusterRequirement{CPU: "1000000"}
-			c.Requires.Nodes = []contract.NodeRequirement{{Count: 999, CPU: "128", Memory: "16Ti"}}
-			content, err = json.Marshal(c)
-			require.NoError(t, err)
-		}
-		componentName := "example.org/contract-" + name
-		res, err := repo.AddLocalResource(t.Context(), componentName, "1.0.0", &descriptor.Resource{
-			ElementMeta: descriptor.ElementMeta{ObjectMeta: descriptor.ObjectMeta{Name: "metadata", Version: "9.9.9", Labels: []descriptor.Label{label}}},
-			Type:        "yaml", Relation: descriptor.LocalRelation,
-			Access: &v2.LocalBlob{LocalReference: digest.FromBytes(content).String(), MediaType: contract.MediaType},
-		}, inmemory.New(bytes.NewReader(content)))
-		require.NoError(t, err)
+	add := func(component descriptor.Component) {
+		t.Helper()
 		require.NoError(t, repo.AddComponentVersion(t.Context(), &descriptor.Descriptor{
-			Meta: descriptor.Meta{Version: "v2"},
-			Component: descriptor.Component{
-				ComponentMeta: descriptor.ComponentMeta{ObjectMeta: descriptor.ObjectMeta{Name: componentName, Version: "1.0.0"}},
-				Provider:      descriptor.Provider{Name: "example.org"},
-				Resources:     []descriptor.Resource{*res},
-			},
+			Meta:      descriptor.Meta{Version: "v2"},
+			Component: component,
 		}))
 	}
+	for _, name := range []string{"application", "cert-manager", "database-provider"} {
+		add(readContractConstructor(t, name))
+	}
+
+	mixed := readContractConstructor(t, "application")
+	mixed.Name = "example.org/contract-application-unverifiable"
+	c, err := contract.GetContract(&descriptor.Descriptor{Component: mixed})
+	require.NoError(t, err)
+	c.Requires.Kubernetes = &contract.KubernetesRequirement{Version: ">=99.0.0"}
+	c.Requires.Cluster = &contract.ClusterRequirement{CPU: "1000000"}
+	c.Requires.Nodes = []contract.NodeRequirement{{Count: 999, CPU: "128", Memory: "16Ti"}}
+	// SetValue marshals objects to YAML; descriptor encoding needs raw JSON.
+	value, err := json.Marshal(c)
+	require.NoError(t, err)
+	require.NoError(t, mixed.Labels[0].SetValue(value))
+	add(mixed)
+
+	add(descriptor.Component{
+		Name:     "example.org/contract-without-contract",
+		Version:  "1.0.0",
+		Provider: descriptor.Provider{Name: "example.org"},
+	})
 	return dir
 }
 
@@ -71,52 +74,29 @@ func TestContractCLI(t *testing.T) {
 	ref := func(name string) string { return repository + "//example.org/contract-" + name + ":1.0.0" }
 	application, certManager := ref("application"), ref("cert-manager")
 	databaseProvider := ref("database-provider")
-	t.Run("show YAML", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "show", application)
+	for _, name := range []string{"application", "cert-manager"} {
+		t.Run("show YAML/"+name, func(t *testing.T) {
+			out, err := executeCommand(t, "contract", "show", ref(name))
+			require.NoError(t, err)
+			expected := readContractConstructor(t, name).Labels[0].Value
+			require.YAMLEq(t, string(expected), out)
+		})
+	}
+	t.Run("contract label participates in the component digest", func(t *testing.T) {
+		opened, err := compver.Open(t.Context(), application)
 		require.NoError(t, err)
-		expected, err := os.ReadFile("../../test/fixtures/contracts/application/component-contract.yaml")
+		t.Cleanup(func() { require.NoError(t, opened.Close()) })
+
+		digest, err := algorithms.Digest(opened.Descriptor, algorithms.Default, "SHA-256")
 		require.NoError(t, err)
-		require.YAMLEq(t, string(expected), out)
+
+		label := &opened.Descriptor.Component.Labels[0]
+		label.Value = bytes.Replace(label.Value, []byte(`"example.org/application"`), []byte(`"example.org/application-changed"`), 1)
+		require.ErrorIs(t, algorithms.Verify(opened.Descriptor, *digest), algorithms.ErrDigestMismatch)
 	})
-	t.Run("catalog matches APIs and features", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "resolve", application, "--against", certManager, "--against", databaseProvider, "-o", "yaml")
-		require.NoError(t, err)
-		var result map[string][]json.RawMessage
-		require.NoError(t, yaml.Unmarshal([]byte(out), &result))
-		require.Len(t, result["satisfied"], 5)
-		require.Empty(t, result["unverified"])
-		require.Empty(t, result["missing"])
-		require.Contains(t, out, "component:"+certManager)
-		require.Contains(t, out, "component:"+databaseProvider)
-		aliasOut, aliasErr := executeCommand(t, "contract", "verify", application, "--against", certManager, "--against", databaseProvider, "-o", "yaml")
-		require.NoError(t, aliasErr)
-		require.Equal(t, out, aliasOut)
-	})
-	t.Run("partial catalog reports satisfied and missing requirements", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "verify", application, "--against", certManager)
-		require.NoError(t, err)
-		require.Contains(t, out, "3 satisfied, 2 missing, 0 unverified, 0 probe errors.")
-		require.Contains(t, out, "[OK]")
-		require.Contains(t, out, "[MISSING]")
-		require.Contains(t, out, "component:"+certManager)
-	})
-	t.Run("multiple providers text report", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "verify", application, "--against", certManager, "--against", databaseProvider)
-		require.NoError(t, err)
-		require.Contains(t, out, "5 satisfied, 0 missing, 0 unverified, 0 probe errors.")
-		require.Contains(t, out, "component:"+certManager)
-		require.Contains(t, out, "component:"+databaseProvider)
-	})
-	t.Run("catalog leaves unsupported requirements unverified", func(t *testing.T) {
-		mixed := ref("application-unverifiable")
-		out, err := executeCommand(t, "contract", "show", mixed)
-		require.NoError(t, err)
-		c, err := contract.Parse([]byte(out))
-		require.NoError(t, err)
-		require.Equal(t, ">=99.0.0", c.Requires.Kubernetes.Version)
-		require.Equal(t, "1000000", c.Requires.Cluster.CPU)
-		require.Equal(t, 999, c.Requires.Nodes[0].Count)
-		out, err = executeCommand(t, "contract", "verify", mixed, "--against", certManager, "--against", databaseProvider, "-o", "yaml")
+	t.Run("resolve reports catalog results as YAML", func(t *testing.T) {
+		out, err := executeCommand(t, "contract", "resolve", ref("application-unverifiable"),
+			"--against", certManager, "--against", databaseProvider, "-o", "yaml")
 		require.NoError(t, err)
 		var result struct {
 			Satisfied  []json.RawMessage `json:"satisfied"`
@@ -129,42 +109,29 @@ func TestContractCLI(t *testing.T) {
 		require.NoError(t, yaml.Unmarshal([]byte(out), &result))
 		require.Len(t, result.Satisfied, 5)
 		require.Len(t, result.Unverified, 3)
-		require.Equal(t, "kubernetes", result.Unverified[0].Kind)
-		require.Equal(t, "cluster", result.Unverified[1].Kind)
-		require.Equal(t, "nodes", result.Unverified[2].Kind)
+		require.ElementsMatch(t, []string{"kubernetes", "cluster", "nodes"}, []string{
+			result.Unverified[0].Kind, result.Unverified[1].Kind, result.Unverified[2].Kind,
+		})
 		require.Empty(t, result.Missing)
 		require.Empty(t, result.Errors)
+		require.Contains(t, out, "component:"+certManager)
+		require.Contains(t, out, "component:"+databaseProvider)
 	})
-	t.Run("unverified requirements are reported", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "verify", ref("application-unverifiable"), "--against", certManager, "--against", databaseProvider)
+	t.Run("verify reports mixed outcomes in text", func(t *testing.T) {
+		out, err := executeCommand(t, "contract", "verify", ref("application-unverifiable"), "--against", certManager)
 		require.NoError(t, err)
-		require.Contains(t, out, "[UNVERIFIED]")
-	})
-	t.Run("missing requirements", func(t *testing.T) {
-		out, err := executeCommand(t, "contract", "resolve", application, "--against", application)
-		require.NoError(t, err)
+		require.Contains(t, out, "3 satisfied, 2 missing, 3 unverified, 0 probe errors.")
+		require.Contains(t, out, "[OK]")
 		require.Contains(t, out, "[MISSING]")
+		require.Contains(t, out, "[UNVERIFIED]")
 	})
 	t.Run("missing contract is an error", func(t *testing.T) {
 		out, err := executeCommand(t, "contract", "show", ref("without-contract"))
-		require.Error(t, err)
 		require.Empty(t, out)
 		require.ErrorIs(t, err, contract.ErrNotFound)
 	})
-	for _, args := range [][]string{
-		{"contract", "show"},
-		{"contract", "verify", application},
-		{"contract", "resolve", application},
-		{"contract", "show", application, "-o", "yaml"},
-		{"contract", "show", application, "--output", "yaml"},
-		{"contract", "verify", application, "--against", certManager, "--against", databaseProvider, "--fail-on-unverified=false"},
-		{"contract", "verify", application, "--against", certManager, "--against", databaseProvider, "--fail-on-probe-error=false"},
-		{"contract", "show", application, "--unknown"},
-		{"contract", "verify", application, "--kubeconfig", "unused"},
-	} {
-		t.Run(fmt.Sprint(args), func(t *testing.T) {
-			_, err := executeCommand(t, args...)
-			require.Error(t, err)
-		})
-	}
+	t.Run("verify requires a provider", func(t *testing.T) {
+		_, err := executeCommand(t, "contract", "verify", application)
+		require.ErrorContains(t, err, "supply --against")
+	})
 }

@@ -3,8 +3,8 @@ package contract
 import "errors"
 
 var (
-	// ErrNotFound indicates that no component contract resource was found.
-	ErrNotFound = errors.New("component contract resource not found")
+	// ErrNotFound indicates that no component contract label was found.
+	ErrNotFound = errors.New("component contract label not found")
 	// ErrUnsupportedAPIVersion indicates an unsupported schema version.
 	ErrUnsupportedAPIVersion = errors.New("unsupported component contract apiVersion")
 	// ErrProbeNotApplicable indicates a requirement kind the probe does not handle.
@@ -13,10 +13,10 @@ var (
 	ErrInvalidYAML = errors.New("invalid contract YAML")
 	// ErrNilContract indicates that a contract was required but not supplied.
 	ErrNilContract = errors.New("contract must not be nil")
-	// ErrMultipleContracts indicates more than one supported contract resource.
-	ErrMultipleContracts = errors.New("component has multiple v1 contract resources")
-	// ErrInvalidResource indicates that a resource name does not identify one resource.
-	ErrInvalidResource = errors.New("invalid component contract resource")
+	// ErrMultipleContracts indicates more than one component contract label.
+	ErrMultipleContracts = errors.New("component has multiple contract labels")
+	// ErrUnsignedContract indicates the contract label is excluded from signing.
+	ErrUnsignedContract = errors.New("component contract label must set signing: true")
 	// ErrNoProbes indicates that verification was requested without probes.
 	ErrNoProbes = errors.New("at least one probe is required")
 	// ErrNilProbe indicates a nil entry in the supplied probes.

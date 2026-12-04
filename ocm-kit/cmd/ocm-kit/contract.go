@@ -120,7 +120,7 @@ func loadContract(ctx context.Context, ref string) (*contract.ComponentContract,
 		return nil, "", err
 	}
 	defer func() { _ = opened.Close() }()
-	c, err := contract.GetContract(ctx, opened.Repository, opened.Descriptor)
+	c, err := contract.GetContract(opened.Descriptor)
 	return c, opened.Ref, err
 }
 

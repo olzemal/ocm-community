@@ -3,7 +3,6 @@ package contract
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,8 +10,6 @@ import (
 	yamlv3 "go.yaml.in/yaml/v3"
 	descriptor "ocm.software/open-component-model/bindings/go/descriptor/runtime"
 	"sigs.k8s.io/yaml"
-
-	"github.com/open-component-model/community/ocm-kit/compver"
 )
 
 // Parse accepts exactly one YAML document and rejects unknown or duplicate fields.
@@ -36,69 +33,39 @@ func Parse(data []byte) (*ComponentContract, error) {
 	return &c, nil
 }
 
-func FindContract(desc *descriptor.Descriptor) (*descriptor.Resource, error) {
+// GetContract parses the signable component contract label from desc.
+// It does not verify component signatures.
+func GetContract(desc *descriptor.Descriptor) (*ComponentContract, error) {
 	if desc == nil {
 		return nil, errors.New("component descriptor must not be nil")
 	}
-	var found *descriptor.Resource
-	var unsupported error
-	for i := range desc.Component.Resources {
-		res := &desc.Component.Resources[i]
-		for _, label := range res.Labels {
-			if label.Name != LabelName {
-				continue
-			}
-			var version string
-			if err := label.GetValue(&version); err != nil {
-				return nil, fmt.Errorf("resource %q contract label: %w", res.Name, err)
-			}
-			if version != "v1" {
-				unsupported = fmt.Errorf("%w: resource %q label is %q, support v1", ErrUnsupportedAPIVersion, res.Name, version)
-				continue
-			}
-			if found != nil {
-				return nil, ErrMultipleContracts
-			}
-			found = res
+	var found *descriptor.Label
+	for i := range desc.Component.Labels {
+		label := &desc.Component.Labels[i]
+		if label.Name != LabelName {
+			continue
 		}
-	}
-	if found != nil {
-		return found, nil
-	}
-	if unsupported != nil {
-		return nil, unsupported
-	}
-	return nil, ErrNotFound
-}
-
-func FetchContract(ctx context.Context, repo compver.Repository, desc *descriptor.Descriptor, res *descriptor.Resource) (*ComponentContract, error) {
-	if repo == nil || desc == nil || res == nil {
-		return nil, errors.New("repository, descriptor and resource must not be nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// ResourceBytes selects by name, so do not allow it to fetch an ambiguous resource.
-	matches := 0
-	for _, candidate := range desc.Component.Resources {
-		if candidate.Name == res.Name {
-			matches++
+		if found != nil {
+			return nil, ErrMultipleContracts
 		}
+		found = label
 	}
-	if matches != 1 {
-		return nil, fmt.Errorf("%w: expected one resource named %q, found %d", ErrInvalidResource, res.Name, matches)
+	if found == nil {
+		return nil, ErrNotFound
 	}
-	data, err := repo.ResourceBytes(ctx, desc.Component.Name, desc.Component.Version, res.Name)
+	if found.Version != "" && found.Version != APIVersion {
+		return nil, fmt.Errorf("%w: contract label version %q, support %q", ErrUnsupportedAPIVersion, found.Version, APIVersion)
+	}
+	if !found.Signing {
+		return nil, ErrUnsignedContract
+	}
+	value := bytes.TrimSpace(found.Value)
+	if len(value) == 0 || value[0] != '{' {
+		return nil, fmt.Errorf("%w: contract label value must be an object", ErrInvalidYAML)
+	}
+	c, err := Parse(value)
 	if err != nil {
-		return nil, fmt.Errorf("fetch contract resource %q: %w", res.Name, err)
+		return nil, fmt.Errorf("parse component contract label: %w", err)
 	}
-	return Parse(data)
-}
-
-func GetContract(ctx context.Context, repo compver.Repository, desc *descriptor.Descriptor) (*ComponentContract, error) {
-	res, err := FindContract(desc)
-	if err != nil {
-		return nil, err
-	}
-	return FetchContract(ctx, repo, desc, res)
+	return c, nil
 }
