@@ -208,12 +208,12 @@ func extractCTF(ctx context.Context, path string, format ctf.FileFormat, dir str
 }
 
 // ComponentVersions lists every component version in the CTF, ordered by
-// component name and, per component, by version descending.
+// component name and then by the SDK's descending version order.
 func (c *CTFRepository) ComponentVersions(ctx context.Context) ([]ComponentVersion, error) {
 	var names []string
-	err := ocictf.NewComponentLister(c.archive).ListComponents(ctx, "", func(n []string) error {
-		names = n
-		return nil
+	err := ocictf.NewComponentLister(c.archive).ListComponents(ctx, "", func(page []string) error {
+		names = page
+		return ctx.Err()
 	})
 	if err != nil {
 		return nil, err
@@ -223,7 +223,7 @@ func (c *CTFRepository) ComponentVersions(ctx context.Context) ([]ComponentVersi
 	for _, name := range names {
 		versions, err := c.repo.ListComponentVersions(ctx, name)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("list versions of %q: %w", name, err)
 		}
 		for _, v := range versions {
 			cvs = append(cvs, ComponentVersion{Name: name, Version: v})

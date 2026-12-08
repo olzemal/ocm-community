@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"github.com/spf13/cobra"
+	descriptor "ocm.software/open-component-model/bindings/go/descriptor/runtime"
 	"sigs.k8s.io/yaml"
 
 	"github.com/open-component-model/community/ocm-kit/compver"
@@ -17,6 +19,7 @@ import (
 )
 
 var ErrorMissingFlag = errors.New("missing flag")
+var ErrMissingProvidesLabel = errors.New("missing " + contract.ProvidesLabelName + " label")
 
 type contractOptions struct {
 	output  string
@@ -24,7 +27,12 @@ type contractOptions struct {
 }
 
 func (o *contractOptions) show(cmd *cobra.Command, ref string) error {
-	c, _, err := loadContract(cmd.Context(), ref)
+	opened, err := compver.Open(cmd.Context(), ref)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = opened.Close() }()
+	c, err := contract.GetContract(opened.Descriptor)
 	if err != nil {
 		return err
 	}
@@ -33,35 +41,85 @@ func (o *contractOptions) show(cmd *cobra.Command, ref string) error {
 
 func (o *contractOptions) verify(cmd *cobra.Command, ref string) error {
 	if len(o.against) == 0 {
-		return fmt.Errorf("%w: %s", ErrorMissingFlag, "supply --against with provider component references")
+		return fmt.Errorf("%w: supply --against with exact provider component references or local CTF paths", ErrorMissingFlag)
 	}
-	c, canonical, err := loadContract(cmd.Context(), ref)
+	ctx := cmd.Context()
+	opened, err := compver.Open(ctx, ref)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = opened.Close() }()
+	c, err := contract.GetContract(opened.Descriptor)
+	if err != nil {
+		return err
+	}
+	consumer := &opened.Descriptor.Component
 	var providers []contract.Provider
-	for _, providerRef := range o.against {
-		provider, source, err := loadContract(cmd.Context(), providerRef)
+	for _, coordinate := range o.against {
+		providers, err = appendProviders(ctx, providers, coordinate, consumer)
 		if err != nil {
-			return fmt.Errorf("provider %q: %w", providerRef, err)
+			return fmt.Errorf("provider %q: %w", coordinate, err)
 		}
-		providers = append(providers, contract.Provider{
-			Ref:      source,
-			Contract: provider,
-		})
 	}
 	probe, err := contract.NewCatalogProbe(providers)
 	if err != nil {
 		return err
 	}
-	result, err := contract.Verify(cmd.Context(), c, probe)
+	result, err := contract.Verify(ctx, c, probe)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if o.output == "yaml" {
 		return writeYAML(cmd.OutOrStdout(), result)
 	}
-	return writeResult(cmd.OutOrStdout(), canonical, result)
+	return writeResult(cmd.OutOrStdout(), opened.Ref, result)
+}
+
+func appendProviders(ctx context.Context, providers []contract.Provider, coordinate string, consumer *descriptor.Component) ([]contract.Provider, error) {
+	component, repo, err := compver.OpenCoordinate(ctx, coordinate)
+	if err != nil {
+		return nil, err
+	}
+	if component != nil {
+		defer func() { _ = component.Close() }()
+		return appendProvider(providers, coordinate, component.Descriptor)
+	}
+	defer func() { _ = repo.Close() }()
+	versions, err := repo.ComponentVersions(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list component versions for %q: %w", coordinate, err)
+	}
+	for _, version := range versions {
+		source := coordinate + "//" + version.Name + ":" + version.Version
+		desc, err := repo.GetComponentVersion(ctx, version.Name, version.Version)
+		if err != nil {
+			return nil, fmt.Errorf("load %q: %w", source, err)
+		}
+		if desc.Component.Name == consumer.Name && desc.Component.Version == consumer.Version {
+			continue
+		}
+		providers, err = appendProvider(providers, source, desc)
+		if err != nil && !errors.Is(err, ErrMissingProvidesLabel) {
+			return nil, err
+		}
+	}
+	return providers, ctx.Err()
+}
+
+func appendProvider(providers []contract.Provider, source string, desc *descriptor.Descriptor) ([]contract.Provider, error) {
+	if !slices.ContainsFunc(desc.Component.Labels, func(label descriptor.Label) bool {
+		return label.Name == contract.ProvidesLabelName
+	}) {
+		return providers, ErrMissingProvidesLabel
+	}
+	provider, err := contract.GetContract(desc)
+	if err != nil {
+		return nil, fmt.Errorf("decode contract for %q: %w", source, err)
+	}
+	return append(providers, contract.Provider{Ref: source, Contract: provider}), nil
 }
 
 func newContractCommand() *cobra.Command {
@@ -112,18 +170,8 @@ func newVerifyCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "text", "Output format (text or yaml)")
-	cmd.Flags().StringSliceVar(&opts.against, "against", nil, "Provider component references (repeat or comma-separate)")
+	cmd.Flags().StringSliceVar(&opts.against, "against", nil, "Exact OCM provider component references or local CTF paths (repeat or comma-separate)")
 	return cmd
-}
-
-func loadContract(ctx context.Context, ref string) (*contract.ComponentContract, string, error) {
-	opened, err := compver.Open(ctx, ref)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = opened.Close() }()
-	c, err := contract.GetContract(opened.Descriptor)
-	return c, opened.Ref, err
 }
 
 func writeYAML(out io.Writer, value any) error {

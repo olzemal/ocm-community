@@ -44,37 +44,52 @@ Duplicate labels, unknown or duplicate fields, and invalid values are rejected.
 
 `ocm-kit contract show <ref>` prints the assembled YAML contract, omitting empty
 sections. An explicit `value: {}` is valid; no contract labels is an error.
-`ocm-kit contract verify <ref> --against <provider-ref>` checks provider claims
+`ocm-kit contract verify <ref> --against <coordinate>` checks provider claims
 without contacting a cluster, installing anything, or verifying signatures.
-Add providers by repeating `--against` or using a comma-separated list. `resolve`
-is an alias for `verify`; use `-o yaml` for a structured report instead of text.
+Repeat `--against` or use a comma-separated list; the first matching provider
+wins. `resolve` is an alias for `verify`; use `-o yaml` for structured output.
+
+OCI providers require an exact component version
+(`ghcr.io/org/catalog//example.org/provider:1.0.0`).
+
+Use `./catalog.ctf` to scan a local CTF directory or archive, or
+`./catalog.ctf//example.org/provider:1.0.0` to select one version. As in the
+OCM CLI, `ctf::` can explicitly mark a local path but is not required.
+Every provider needs a `provides` label, even when its value is `{}`. An
+explicit component without that label is an error. CTF scans skip those
+components and the consumer's own name and version. They check the remaining
+versions in component name order, newest version first within each component.
 
 Both commands accept OCI and CTF references. A printed report exits `0`, even
 with missing or unverified requirements or probe errors. Invalid arguments,
 missing or invalid contracts, and load or output errors exit `1`.
 
-From `ocm-kit/`, try the [three fixtures](../test/fixtures/contracts). Rebuild
-old single-label or resource-based examples in fresh CTF paths. To migrate a
-published contract, publish a new component version and sign it again if needed.
+From `ocm-kit/`, with `ocm` (v2) and an up-to-date `ocm-kit` on your `PATH`,
+add all three [fixtures](../test/fixtures/contracts) to one CTF. Select the
+application by exact version because the CTF contains multiple components.
 
 ```bash
+fixtures=test/fixtures/contracts
+catalog="$fixtures/ctf"
 for fixture in application cert-manager database-provider; do
-  (cd "test/fixtures/contracts/$fixture" && \
-    ocm add component-version --repository ./ctf --constructor component-constructor.yaml)
+  ocm add component-version --repository "$catalog" \
+    --constructor "$fixtures/$fixture/component-constructor.yaml"
 done
 
-ocm-kit contract show test/fixtures/contracts/application/ctf
+application="$catalog//example.org/contract-application:1.0.0"
+ocm-kit contract show "$application"
 
-# Three requirements satisfied; two missing.
-ocm-kit contract verify test/fixtures/contracts/application/ctf \
-  --against test/fixtures/contracts/cert-manager/ctf
+# Three requirements satisfied; two missing. Select just cert-manager.
+ocm-kit contract verify "$application" \
+  --against "$catalog//example.org/contract-cert-manager:1.0.0"
 
-# All five requirements satisfied.
-ocm-kit contract verify test/fixtures/contracts/application/ctf \
-  --against test/fixtures/contracts/cert-manager/ctf \
-  --against test/fixtures/contracts/database-provider/ctf
+# All five satisfied. Scan the shared CTF for providers, excluding the application itself.
+ocm-kit contract verify "$application" --against "$catalog"
 ```
 
 In Go, use [`contract.GetContract`](../contract/contract.go) to read and validate
 a loaded descriptor. Evaluate it with `contract.Verify` and a catalog probe
 from `contract.NewCatalogProbe`, or supply your own probes.
+Use [`compver.OpenCoordinate`](../compver/component.go) to open an exact component
+version or a local CTF. For a CTF, use `ComponentVersions` to list versions,
+then load descriptors only as needed.
